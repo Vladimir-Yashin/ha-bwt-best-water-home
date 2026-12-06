@@ -179,6 +179,9 @@ BWT softener consumption may not equal whole-house water consumption. It may onl
 
 ## Development
 
+See the [API reference](docs/API.md) for OAuth, customer discovery, consumption
+queries, additional device fields, and API limits.
+
 Run tests with stdlib unittest:
 
 ```bash
