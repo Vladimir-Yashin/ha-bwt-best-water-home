@@ -2,6 +2,7 @@ import importlib
 import sys
 import types
 import unittest
+from unittest.mock import AsyncMock, patch
 
 
 class RuntimeTokenRefreshTests(unittest.IsolatedAsyncioTestCase):
@@ -158,6 +159,50 @@ class RuntimeTokenRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.data["access_token"], "new-access")
         self.assertEqual(entry.data["refresh_token"], "refresh-token")
         self.assertEqual(started_flows, [])
+
+    async def test_skyline_polls_hourly_history_and_notifies_existing_sensors(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.__init__")
+        hass = types.SimpleNamespace(config=types.SimpleNamespace(components={"recorder"}))
+        entry = types.SimpleNamespace(entry_id="entry", data={"access_token": "fake", "customer_id": "customer", "product_instance_id": "product"}, options={})
+        runtime = module.BwtRuntime(hass, entry)
+        product = types.SimpleNamespace(product_instance_id="product", name="Softener", shadow_type="SkylineShadow")
+        runtime.client = types.SimpleNamespace(get_products=AsyncMock(return_value=[product]), get_device_stats=AsyncMock(side_effect=["daily", "hourly"]))
+        observed = []
+        runtime.add_refresh_listener(lambda: observed.append(runtime.last_stats))
+        with patch("custom_components.bwt_best_water_home.statistics.async_import_hourly_statistics", new_callable=AsyncMock) as importer:
+            await runtime.async_refresh_and_notify()
+        self.assertEqual(observed, ["daily"])
+        self.assertEqual(runtime.cron_schedule, "0 2 * * *")
+        self.assertEqual(runtime.client.get_device_stats.await_args_list[1].kwargs, {"resolution": "Hour"})
+        importer.assert_awaited_once_with(hass, entry, "Softener", "hourly")
+
+    async def test_hourly_failure_does_not_block_daily_entities_or_later_polls(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.__init__")
+        hass = types.SimpleNamespace(config=types.SimpleNamespace(components={"recorder"}))
+        entry = types.SimpleNamespace(entry_id="entry", data={"access_token": "fake", "customer_id": "customer", "product_instance_id": "product"}, options={"cron_schedule": "0 * * * *"})
+        runtime = module.BwtRuntime(hass, entry)
+        product = types.SimpleNamespace(product_instance_id="product", name="Softener", shadow_type="SkylineShadow")
+        runtime.client = types.SimpleNamespace(get_products=AsyncMock(return_value=[product]), get_device_stats=AsyncMock(side_effect=["daily", RuntimeError("network"), "updated daily", "hourly"]))
+        observed = []
+        runtime.add_refresh_listener(lambda: observed.append(runtime.last_stats))
+        with patch("custom_components.bwt_best_water_home.statistics.async_import_hourly_statistics", new_callable=AsyncMock) as importer:
+            with self.assertLogs(module.__name__, level="ERROR"):
+                await runtime.async_refresh_and_notify()
+            await runtime.async_refresh_and_notify()
+        self.assertEqual(observed, ["daily", "updated daily"])
+        self.assertEqual(runtime.cron_schedule, "0 * * * *")
+        importer.assert_awaited_once()
+
+    async def test_without_recorder_existing_sensors_still_work(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.__init__")
+        hass = types.SimpleNamespace(config=types.SimpleNamespace(components=set()))
+        entry = types.SimpleNamespace(entry_id="entry", data={"access_token": "fake", "customer_id": "customer", "product_instance_id": "product"}, options={})
+        runtime = module.BwtRuntime(hass, entry)
+        product = types.SimpleNamespace(product_instance_id="product", name="Softener", shadow_type="SkylineShadow")
+        runtime.client = types.SimpleNamespace(get_products=AsyncMock(return_value=[product]), get_device_stats=AsyncMock(return_value="daily"))
+        await runtime.async_refresh_and_notify()
+        self.assertEqual(runtime.last_stats, "daily")
+        runtime.client.get_device_stats.assert_awaited_once()
 
 
 if __name__ == "__main__":

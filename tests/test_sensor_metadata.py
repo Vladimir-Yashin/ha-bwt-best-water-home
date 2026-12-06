@@ -1,7 +1,12 @@
 import importlib
+import asyncio
+import datetime as dt
 import sys
 import types
 import unittest
+from unittest.mock import patch
+
+from custom_components.bwt_best_water_home.api import BwtDataPoint, BwtDeviceStats
 
 
 class SensorMetadataTests(unittest.TestCase):
@@ -103,6 +108,70 @@ class SensorMetadataTests(unittest.TestCase):
 
         self.assertEqual(sensor_module.BwtDailyWaterSensor._attr_name, "Daily water consumption")
         self.assertEqual(sensor_module.BwtDailySaltSensor._attr_name, "Daily salt consumption")
+
+    def test_existing_unique_ids_and_total_metadata_are_unchanged(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        runtime = types.SimpleNamespace(product_id="product", product_name="Softener")
+        entry = types.SimpleNamespace(entry_id="entry", title="Softener")
+        for cls, suffix in [(module.BwtWaterTotalSensor, "water_total"), (module.BwtDailyWaterSensor, "daily_water"), (module.BwtDailySaltSensor, "daily_salt")]:
+            self.assertEqual(cls(runtime, entry)._attr_unique_id, f"entry_{suffix}")
+        self.assertEqual(module.BwtWaterTotalSensor._attr_state_class, "total_increasing")
+        self.assertEqual(module.BwtWaterTotalSensor._attr_native_unit_of_measurement, "m³")
+
+    def test_daily_selection_uses_local_date_and_does_not_reuse_yesterday(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        yesterday = BwtDataPoint(dt.datetime(2026, 12, 4, 23, tzinfo=dt.UTC), 227)
+        today = BwtDataPoint(dt.datetime(2026, 12, 5, 23, tzinfo=dt.UTC), 52)
+        stats = BwtDeviceStats("Litre", [today, yesterday], "Gram", [], "Europe/Brussels", True)
+        now = dt.datetime(2026, 12, 5, 23, 30, tzinfo=dt.UTC)
+        self.assertEqual(module._daily_point(stats.water_points, stats, now=now), today)
+        self.assertIsNone(module._daily_point([yesterday], stats, now=now))
+        # A new local day does not inherit yesterday's value before a new poll.
+        self.assertIsNone(module._daily_point(stats.water_points, stats, now=now + dt.timedelta(days=1)))
+        legacy = BwtDeviceStats("Litre", [yesterday], "Kilogram", [])
+        self.assertEqual(module._daily_point(legacy.water_points, legacy, now=now), yesterday)
+
+    def test_daily_entities_expose_today_value_and_period_without_renaming(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        now = dt.datetime.now(dt.UTC)
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        stats = BwtDeviceStats("Litre", [BwtDataPoint(today, 52)], "Gram", [BwtDataPoint(today, 2100)], "UTC", True)
+        runtime = types.SimpleNamespace(product_id="product", product_name="Softener", last_stats=stats)
+        entry = types.SimpleNamespace(entry_id="entry", title="Softener")
+        water, salt = module.BwtDailyWaterSensor(runtime, entry), module.BwtDailySaltSensor(runtime, entry)
+        self.assertEqual(water.native_value, 52)
+        self.assertEqual(salt.native_value, 2100)
+        self.assertEqual(salt.native_unit_of_measurement, "g")
+        self.assertEqual(water.extra_state_attributes["period_start"], today.isoformat())
+        total = module.BwtWaterTotalSensor(runtime, entry)
+        total.accumulator.total_l = 1000
+        self.assertEqual(total.native_value, 1.0)  # Today's partial day is not added to legacy total.
+
+    def test_scheduled_failure_still_schedules_next_poll(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        callbacks = []
+        now = dt.datetime(2026, 12, 6, 12, tzinfo=dt.UTC)
+
+        async def fail():
+            raise RuntimeError("network unavailable")
+
+        runtime = types.SimpleNamespace(
+            product_id="product", product_name="Softener", time_zone="UTC", cron_schedule="0 * * * *",
+            async_refresh_and_notify=fail, add_refresh_listener=lambda listener: (lambda: None),
+        )
+        hass = types.SimpleNamespace(data={"bwt_best_water_home": {"entry": runtime}})
+        entry = types.SimpleNamespace(entry_id="entry", title="Softener", async_on_unload=lambda callback: None)
+
+        def schedule(hass, callback, when):
+            callbacks.append((callback, when))
+            return lambda: None
+
+        with patch.object(module, "async_track_point_in_time", side_effect=schedule), patch.object(module.dt_util, "now", return_value=now):
+            asyncio.run(module.async_setup_entry(hass, entry, lambda entities: None))
+            with self.assertRaises(RuntimeError):
+                asyncio.run(callbacks[0][0](now))
+        self.assertEqual(len(callbacks), 2)
+        self.assertEqual(callbacks[-1][1], now + dt.timedelta(hours=1))
 
 
 if __name__ == "__main__":

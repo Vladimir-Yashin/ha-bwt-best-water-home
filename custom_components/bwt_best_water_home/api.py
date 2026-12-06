@@ -46,6 +46,9 @@ class BwtDeviceStats:
     water_points: list[BwtDataPoint]
     salt_unit: str | None
     salt_points: list[BwtDataPoint]
+    time_zone: str = DEFAULT_TIME_ZONE
+    includes_today: bool = False
+    until_date: dt.datetime | None = None
 
 
 BwtSkylineStats = BwtDeviceStats
@@ -239,8 +242,9 @@ class BwtBestWaterHomeClient:
             customer_id,
             product_instance_id,
             days=days,
-            time_zone=time_zone,
+            time_zone="UTC" if resolution == "Hour" else time_zone,
             resolution=resolution,
+            include_today=True,
         )
 
     async def get_perla_stats(
@@ -280,8 +284,11 @@ class BwtBestWaterHomeClient:
         days: int,
         time_zone: str,
         resolution: str,
+        include_today: bool = False,
     ) -> BwtDeviceStats:
-        from_date, until_date = _bucketed_stats_window(days=days, time_zone=time_zone)
+        from_date, until_date = _bucketed_stats_window(
+            days=days, time_zone=time_zone, resolution=resolution, include_today=include_today,
+        )
         data = await self._graphql(query, {
             "productInstanceId": product_instance_id,
             "format": resolution,
@@ -297,12 +304,18 @@ class BwtBestWaterHomeClient:
             water_points=_parse_points(water.get("dataPoints") or []),
             salt_unit=salt.get("measurementUnit"),
             salt_points=_parse_points(salt.get("dataPoints") or []),
+            time_zone=time_zone,
+            includes_today=include_today and resolution == "Day",
+            until_date=until_date,
         )
 
 
 def _parse_points(points: list[dict[str, Any]]) -> list[BwtDataPoint]:
     parsed: list[BwtDataPoint] = []
     for point in points:
+        # A missing reading is not zero consumption. Preserve it as missing.
+        if point.get("date") is None or point.get("value") is None:
+            continue
         raw_date = str(point["date"])
         if raw_date.endswith("Z"):
             raw_date = raw_date[:-1] + "+00:00"
@@ -315,17 +328,27 @@ def _bucketed_stats_window(
     days: int = 7,
     time_zone: str = DEFAULT_TIME_ZONE,
     now: dt.datetime | None = None,
+    resolution: str = "Day",
+    include_today: bool = False,
 ) -> tuple[dt.datetime, dt.datetime]:
-    """Return the app-style closed daily statistics window."""
+    """Return daily history or the last 48 complete UTC hours.
+
+    Skyline rejects hourly requests spanning more than 48 hours. Use UTC hour
+    boundaries so DST never changes the duration or duplicates a bucket.
+    """
 
     zone = _zoneinfo_or_utc(time_zone)
     current = now or dt.datetime.now(dt.UTC)
     if current.tzinfo is None:
         current = current.replace(tzinfo=dt.UTC)
+    if resolution == "Hour":
+        hour = current.astimezone(dt.UTC).replace(minute=0, second=0, microsecond=0)
+        return hour - dt.timedelta(hours=48), hour - dt.timedelta(milliseconds=1)
     local_now = current.astimezone(zone)
     from_local = (local_now - dt.timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
     until_local = (local_now - dt.timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=999000)
-    return from_local.astimezone(dt.UTC), until_local.astimezone(dt.UTC)
+    until_date = current if include_today else until_local
+    return from_local.astimezone(dt.UTC), until_date.astimezone(dt.UTC)
 
 
 def _zoneinfo_or_utc(time_zone: str) -> dt.tzinfo:
