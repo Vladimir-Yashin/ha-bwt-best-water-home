@@ -1,11 +1,13 @@
 import datetime as dt
 import unittest
+from unittest.mock import patch
 
 from custom_components.bwt_best_water_home.api import (
     BwtAuthError,
     BwtBestWaterHomeClient,
     _bucketed_stats_window,
     _format_graphql_datetime,
+    _parse_points,
 )
 from custom_components.bwt_best_water_home.accumulator import WaterAccumulator
 
@@ -24,6 +26,47 @@ class FakeTransport:
 
 
 class BwtClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_skyline_daily_window_includes_today_and_hourly_window_is_bounded(self):
+        empty_stats = {"data": {"water": {"measurementUnit": "Litre", "dataPoints": []}, "salt": {"measurementUnit": "Gram", "dataPoints": []}}}
+        transport = FakeTransport([empty_stats, empty_stats])
+        client = BwtBestWaterHomeClient("fake-token", transport=transport)
+        now = dt.datetime(2026, 12, 6, 12, 34, tzinfo=dt.UTC)
+        original_window = _bucketed_stats_window
+
+        def fixed_window(**kwargs):
+            return original_window(now=now, **kwargs)
+
+        with patch("custom_components.bwt_best_water_home.api._bucketed_stats_window", side_effect=fixed_window):
+            daily = await client.get_skyline_stats("customer", "product", time_zone="Europe/Brussels")
+            hourly = await client.get_skyline_stats("customer", "product", time_zone="Europe/Brussels", resolution="Hour")
+        day_vars, hour_vars = [call[1]["variables"] for call in transport.calls]
+        self.assertEqual(day_vars["untilDate"], "2026-12-06T12:34:00.000Z")
+        self.assertEqual(day_vars["ianaTimeZone"], "Europe/Brussels")
+        self.assertTrue(daily.includes_today)
+        self.assertEqual(daily.time_zone, "Europe/Brussels")
+        self.assertEqual(hour_vars["format"], "Hour")
+        self.assertEqual(hour_vars["ianaTimeZone"], "UTC")
+        self.assertEqual(hour_vars["fromDate"], "2026-12-04T12:00:00.000Z")
+        self.assertEqual(hour_vars["untilDate"], "2026-12-06T11:59:59.999Z")
+        self.assertFalse(hourly.includes_today)
+
+    def test_hourly_window_is_48_hours_at_midnight_and_across_dst(self):
+        for date in ("2026-12-06T00:00:00+00:00", "2026-10-25T02:15:00+00:00", "2026-03-29T02:15:00+00:00"):
+            now = dt.datetime.fromisoformat(date)
+            start, end = _bucketed_stats_window(time_zone="Europe/Brussels", now=now, resolution="Hour")
+            self.assertEqual(end - start, dt.timedelta(hours=48, milliseconds=-1))
+            self.assertEqual(start.minute, 0)
+            self.assertLess(end, now.replace(minute=0))
+
+    def test_missing_readings_remain_missing_not_zero(self):
+        points = _parse_points([
+            {"date": "2026-12-06T10:00:00Z", "value": None},
+            {"date": None, "value": 10},
+            {"date": "2026-12-06T11:00:00Z", "value": 0},
+        ])
+        self.assertEqual(len(points), 1)
+        self.assertEqual(points[0].value, 0)
+
     async def test_client_discovers_customer_product_and_skyline_stats(self):
         transport = FakeTransport([
             {"data": {"userProfile": {"assignedCustomerIds": ["cust-1"]}}},

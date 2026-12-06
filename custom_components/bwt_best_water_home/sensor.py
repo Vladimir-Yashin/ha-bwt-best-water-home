@@ -13,6 +13,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from .accumulator import WaterAccumulator
+from .api import _zoneinfo_or_utc
 from .const import DOMAIN
 from .cron_schedule import next_cron_time
 
@@ -30,8 +31,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
     async def _scheduled_refresh(now):
         nonlocal remove_scheduled_refresh
-        await runtime.async_refresh_and_notify()
-        remove_scheduled_refresh = _schedule_next_refresh(now)
+        try:
+            await runtime.async_refresh_and_notify()
+        finally:
+            # A transient network/auth error must not stop all future polling.
+            remove_scheduled_refresh = _schedule_next_refresh()
 
     def _schedule_next_refresh(now=None):
         if now is None:
@@ -115,7 +119,14 @@ class BwtDailyWaterSensor(BwtBaseSensor):
         stats = self.runtime.last_stats
         if not stats or not stats.water_points:
             return None
-        return stats.water_points[-1].value
+        point = _daily_point(stats.water_points, stats)
+        return point.value if point else None
+
+    @property
+    def extra_state_attributes(self):
+        stats = self.runtime.last_stats
+        point = _daily_point(stats.water_points, stats) if stats else None
+        return {"period_start": point.date.isoformat() if point else None}
 
 
 class BwtDailySaltSensor(BwtBaseSensor):
@@ -138,4 +149,20 @@ class BwtDailySaltSensor(BwtBaseSensor):
         stats = self.runtime.last_stats
         if not stats or not stats.salt_points:
             return None
-        return stats.salt_points[-1].value
+        point = _daily_point(stats.salt_points, stats)
+        return point.value if point else None
+
+    @property
+    def extra_state_attributes(self):
+        stats = self.runtime.last_stats
+        point = _daily_point(stats.salt_points, stats) if stats else None
+        return {"period_start": point.date.isoformat() if point else None}
+
+
+def _daily_point(points, stats, *, now=None):
+    """Select today's local bucket for Skyline, retaining Perla's closed-day behavior."""
+    if stats.includes_today:
+        zone = _zoneinfo_or_utc(stats.time_zone)
+        today = (now or dt.datetime.now(dt.UTC)).astimezone(zone).date()
+        points = [point for point in points if point.date.astimezone(zone).date() == today]
+    return max(points, key=lambda point: point.date) if points else None
