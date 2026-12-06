@@ -20,7 +20,7 @@ def _enable_custom_integrations(enable_custom_integrations):
     """Let Home Assistant load the integration from custom_components/."""
 
 
-def _series(unit: str, values: list[float], period: dict) -> dict:
+def _series(unit: str, values: list[float | None], period: dict) -> dict:
     """Daily buckets from three days ago to today, limited like BWT to the requested period."""
     today = dt.datetime.now(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     first = dt.datetime.fromisoformat(period["fromDate"])
@@ -31,7 +31,7 @@ def _series(unit: str, values: list[float], period: dict) -> dict:
         "dataPoints": [
             {"date": date.isoformat(), "value": value}
             for date, value in zip(dates, values)
-            if first <= date <= last
+            if value is not None and first <= date <= last
         ],
     }
 
@@ -42,7 +42,13 @@ def _products(shadow: dict) -> dict:
 
 
 @pytest.fixture
-def bwt_cloud():
+def today_usage():
+    """Today's optional bucket can change between polls."""
+    return {"water": 50, "salt": 5}
+
+
+@pytest.fixture
+def bwt_cloud(today_usage):
     """Fake the BWT GraphQL cloud at the HTTP layer and record the queries made."""
     calls: list[str] = []
 
@@ -56,8 +62,8 @@ def bwt_cloud():
         if operation == "SkylineStats":
             period = payload["variables"]
             return {"data": {
-                "water": _series("Liter", [100, 200, 300, 50], period),
-                "salt": _series("Gram", [10, 20, 30, 5], period),
+                "water": _series("Liter", [100, 200, 300, today_usage["water"]], period),
+                "salt": _series("Gram", [10, 20, 30, today_usage["salt"]], period),
             }}
         if operation == "SkylineStatus":
             return _products({

@@ -32,20 +32,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     ]
     async_add_entities(entities)
 
-    status_added = False
+    skyline_added = False
 
-    def _add_status_sensors_for_skyline() -> None:
-        # Status fields exist only on SkylineShadow; the type is known from the saved
+    def _add_skyline_sensors() -> None:
+        # These sensors require SkylineShadow; the type is known from the saved
         # entry, or else after the first successful refresh.
-        nonlocal status_added
-        if status_added or runtime.shadow_type != "SkylineShadow":
+        nonlocal skyline_added
+        if skyline_added or runtime.shadow_type != "SkylineShadow":
             return
-        status_added = True
-        status_sensors = [BwtStatusSensor(runtime, entry, description) for description in STATUS_SENSORS]
-        entities.extend(status_sensors)
-        async_add_entities(status_sensors)
+        skyline_added = True
+        skyline_sensors = [
+            BwtWaterTotalHourlySensor(runtime, entry),
+            *(BwtStatusSensor(runtime, entry, description) for description in STATUS_SENSORS),
+        ]
+        entities.extend(skyline_sensors)
+        async_add_entities(skyline_sensors)
 
-    _add_status_sensors_for_skyline()
+    _add_skyline_sensors()
 
     remove_scheduled_refresh = None
 
@@ -70,7 +73,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         return async_track_point_in_time(hass, _scheduled_refresh, next_run)
 
     def _write_entity_states() -> None:
-        _add_status_sensors_for_skyline()
+        _add_skyline_sensors()
         for entity in entities:
             if entity.hass is not None:
                 entity.async_write_ha_state()
@@ -187,6 +190,55 @@ class BwtWaterTotalSensor(BwtBaseSensor):
             "last_processed": state.last_processed.isoformat() if state.last_processed else None,
             "source": "BWT/AIDU app daily bucket accumulator",
             "warning": "Derived from BWT softener bucketed consumption; not a direct main water meter.",
+        }
+
+
+class BwtWaterTotalHourlySensor(BwtBaseSensor):
+    """Cumulative Skyline water in litres, with an independent checkpoint."""
+
+    _attr_name = "Water total (hourly)"
+    _attr_device_class = SensorDeviceClass.WATER
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_native_unit_of_measurement = UnitOfVolume.LITERS
+
+    def __init__(self, runtime, entry: ConfigEntry) -> None:
+        super().__init__(runtime, entry, "water_total_hourly")
+        self.accumulator = WaterAccumulator()
+        self._meter_l = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.accumulator = WaterAccumulator.from_state(self._restored_attributes)
+        self._meter_l = self._restored_value
+
+    def _restore_attributes(self, attributes):
+        return {key: attributes.get(key) for key in ("total_l", "last_processed")}
+
+    def _has_live_data(self) -> bool:
+        return self.runtime.last_stats is not None
+
+    def _live_value(self):
+        stats = self.runtime.last_stats
+        if not stats.water_points and stats.water_today is None:
+            return self._meter_l
+        closed = self.accumulator.update_from_daily_litre_points(stats.water_points, now=stats.until_date)
+        # Yesterday can still receive late readings. Include it provisionally
+        # until the accumulator's 25-hour grace period has elapsed.
+        pending = {
+            p.date: p.value for p in stats.water_points
+            if closed.last_processed is None or p.date > closed.last_processed
+        }
+        if stats.water_today is not None:
+            pending[stats.water_today.date] = stats.water_today.value
+        # A downward correction must not look like a meter reset in Energy.
+        self._meter_l = max(self._meter_l or 0, closed.total_l + sum(pending.values()))
+        return self._meter_l
+
+    def _live_attributes(self):
+        last = self.accumulator.last_processed
+        return {
+            "total_l": self.accumulator.total_l,
+            "last_processed": last.isoformat() if last else None,
         }
 
 

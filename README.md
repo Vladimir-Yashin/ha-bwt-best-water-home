@@ -32,7 +32,7 @@ The integration supports the app-observed cloud statistic fields for:
   - `skylineStatisticsTotalWaterConsumption`
   - `skylineStatisticsTotalSaltConsumption`
 
-The BWT API currently appears to provide bucketed consumption values, not a true lifetime water counter. This integration therefore derives the Energy-dashboard water total by checkpointing and summing closed daily buckets.
+BWT reports consumption in daily buckets. Each water total accumulates readings independently, starting with the available history on its first poll.
 
 ## Entities
 
@@ -40,11 +40,15 @@ The BWT API currently appears to provide bucketed consumption values, not a true
   - unit: `m³`
   - `device_class: water`
   - `state_class: total_increasing`
-  - intended for Home Assistant Energy water dashboard
+  - includes completed days only
 - `sensor.<device>_daily_water`
-  - latest daily BWT bucket in litres
+  - last completed day in litres
 - `sensor.<device>_daily_salt`
-  - latest daily BWT salt bucket in grams
+  - last completed day in grams
+- `sensor.<device>_water_total_hourly` (Skyline only)
+  - cumulative litres including today's usage so far
+
+For hourly tracking in Energy, select **Water total (hourly)** and set the polling schedule to `0 * * * *`. Select **only one water source per softener** to avoid double counting. Missed hours appear together at the next poll.
 
 Devices reported as `SkylineShadow` (this includes a tested My Perla Optimum) also get status sensors, read from the product shadow on each scheduled refresh:
 
@@ -99,7 +103,7 @@ Default schedule:
 0 2 * * *
 ```
 
-This means once per day at 02:00 in the configured IANA time zone, defaulting to `Europe/Brussels`. You can configure another standard five-field cron expression if needed, but conservative polling is recommended to avoid unnecessary BWT API calls and rate-limit/session issues.
+This means once per day at 02:00 in the configured IANA time zone, defaulting to `UTC`. You can configure another standard five-field cron expression if needed, but conservative polling is recommended to avoid unnecessary BWT API calls and rate-limit/session issues.
 
 The integration does not refresh immediately during Home Assistant startup; it waits for the next scheduled run. Until then, every sensor shows the value saved before the restart instead of unknown. Use **Force data polling** for fresh data.
 

@@ -2,6 +2,7 @@ import importlib
 import sys
 import types
 import unittest
+from unittest.mock import AsyncMock
 
 
 class RuntimeTokenRefreshTests(unittest.IsolatedAsyncioTestCase):
@@ -167,6 +168,24 @@ class RuntimeTokenRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.data["access_token"], "new-access")
         self.assertEqual(entry.data["refresh_token"], "refresh-token")
         self.assertEqual(started_flows, [])
+
+    async def test_skyline_polls_daily_stats_once_even_with_recorder(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.__init__")
+        hass = types.SimpleNamespace(config=types.SimpleNamespace(components={"recorder"}))
+        entry = types.SimpleNamespace(
+            entry_id="entry", options={},
+            data={"access_token": "fake", "customer_id": "customer", "shadow_type": "SkylineShadow"},
+        )
+        runtime = module.BwtRuntime(hass, entry)
+        product = types.SimpleNamespace(product_instance_id="product", name="Softener", shadow_type="SkylineShadow")
+        runtime.client = types.SimpleNamespace(
+            get_products=AsyncMock(return_value=[product]),
+            get_device_stats=AsyncMock(return_value="daily"),
+            get_skyline_status=AsyncMock(return_value=None),
+        )
+        await runtime.async_refresh_and_notify()
+        self.assertEqual(runtime.last_stats, "daily")
+        runtime.client.get_device_stats.assert_awaited_once()
 
 
 if __name__ == "__main__":

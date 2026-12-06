@@ -19,12 +19,14 @@ try:
     from pytest_homeassistant.common import (
         MockConfigEntry,
         async_fire_time_changed,
+        mock_restore_cache,
         mock_restore_cache_with_extra_data,
     )
 except ModuleNotFoundError:  # Home Assistant before 2026.11 needs the older plugin.
     from pytest_homeassistant_custom_component.common import (
         MockConfigEntry,
         async_fire_time_changed,
+        mock_restore_cache,
         mock_restore_cache_with_extra_data,
     )
 
@@ -33,7 +35,7 @@ except ModuleNotFoundError:  # Home Assistant before 2026.11 needs the older plu
 pytestmark = pytest.mark.freeze_time("2026-06-15 12:00:00+00:00")
 
 
-def _entry(hass) -> MockConfigEntry:
+def _entry(hass, *, legacy=False) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
         title="Softener",
@@ -42,7 +44,7 @@ def _entry(hass) -> MockConfigEntry:
             "access_token": "token",
             "customer_id": "customer-1",
             "product_instance_id": PRODUCT_ID,
-            "shadow_type": "SkylineShadow",
+            **({} if legacy else {"shadow_type": "SkylineShadow"}),
             "time_zone": "UTC",
         },
     )
@@ -93,20 +95,80 @@ async def test_setup_waits_for_a_refresh_then_shows_data(hass, bwt_cloud):
     assert float(_state(hass, entry, "sensor", "hardness_in").state) == 30
 
 
+async def test_upgrade_from_1_0_0_preserves_consumption_sensors(hass, bwt_cloud):
+    entry = _entry(hass, legacy=True)
+    # 1.0.0 saved a RestoreEntity checkpoint only for water_total. The
+    # daily readings below are the last recorded states before the upgrade.
+    saved = {
+        "water_total": ("softener_water_total", 1.428, "m³", "water", "total_increasing"),
+        "daily_water": ("softener_daily_water_consumption", 300, "L", "water", "total"),
+        "daily_salt": ("softener_daily_salt_consumption", 30, "g", "weight", "measurement"),
+    }
+    for suffix, (object_id, *_) in saved.items():
+        er.async_get(hass).async_get_or_create(
+            "sensor", DOMAIN, f"{entry.entry_id}_{suffix}", suggested_object_id=object_id, config_entry=entry,
+        )
+    mock_restore_cache(hass, [State("sensor.softener_water_total", "1.428", {
+        "total_l": 1428, "last_processed": "2026-06-14T00:00:00+00:00",
+    })])
+    await _setup(hass, entry)
+    assert float(_state(hass, entry, "sensor", "water_total").state) == 1.428
+
+    await _press_refresh(hass, entry)
+
+    for suffix, (object_id, value, unit, device_class, state_class) in saved.items():
+        state = _state(hass, entry, "sensor", suffix)
+        assert state.entity_id == f"sensor.{object_id}"
+        assert float(state.state) == value
+        assert state.attributes["unit_of_measurement"] == unit
+        assert state.attributes["device_class"] == device_class
+        assert state.attributes["state_class"] == state_class
+
+    meter = _state(hass, entry, "sensor", "water_total_hourly")
+    assert float(meter.state) == 650  # Independent baseline of 600 L plus 50 L today.
+    assert meter.attributes["unit_of_measurement"] == "L"
+    assert meter.attributes["device_class"] == "water"
+    assert meter.attributes["state_class"] == "total_increasing"
+    assert bwt_cloud.count("SkylineStats") == 1
+
+
+async def test_only_new_meter_changes_when_today_arrives(hass, bwt_cloud, today_usage):
+    entry = _entry(hass)
+    await _setup(hass, entry)
+    for water, salt, expected in [(None, None, 600), (50, 0, 650), (75, 5, 675)]:
+        today_usage.update(water=water, salt=salt)
+        await _press_refresh(hass, entry)
+        assert float(_state(hass, entry, "sensor", "water_total").state) == 0.6
+        assert float(_state(hass, entry, "sensor", "daily_water").state) == 300
+        assert float(_state(hass, entry, "sensor", "daily_salt").state) == 30
+        assert float(_state(hass, entry, "sensor", "water_total_hourly").state) == expected
+
+
 async def test_total_saved_before_a_restart_is_kept(hass, bwt_cloud):
     last_processed = (dt.datetime.now(dt.UTC) - dt.timedelta(days=10)).isoformat()
-    mock_restore_cache_with_extra_data(hass, [(
-        State("sensor.softener_water_total", "1.5", {"total_l": 1500.0, "last_processed": last_processed}),
-        {"native_value": 1.5, "native_unit_of_measurement": "m\u00b3"},
-    )])
+    mock_restore_cache_with_extra_data(hass, [
+        (
+            State("sensor.softener_water_total", "1.5", {"total_l": 1500.0, "last_processed": last_processed}),
+            {"native_value": 1.5, "native_unit_of_measurement": "m³"},
+        ),
+        (
+            State("sensor.softener_water_total_hourly", "980", {
+                "total_l": 900, "last_processed": "2026-06-14T00:00:00+00:00",
+            }),
+            {"native_value": 980, "native_unit_of_measurement": "L"},
+        ),
+    ])
     entry = _entry(hass)
     await _setup(hass, entry)
 
     assert float(_state(hass, entry, "sensor", "water_total").state) == 1.5
+    assert float(_state(hass, entry, "sensor", "water_total_hourly").state) == 980
 
     await _press_refresh(hass, entry)
 
     assert float(_state(hass, entry, "sensor", "water_total").state) == 2.1
+    # Today's reading dropped from 80 L to 50 L while HA was offline.
+    assert float(_state(hass, entry, "sensor", "water_total_hourly").state) == 980
 
 
 async def test_schedule_polls_until_the_entry_is_unloaded(hass, bwt_cloud):

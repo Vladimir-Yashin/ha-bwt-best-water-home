@@ -205,6 +205,67 @@ class SensorMetadataTests(unittest.TestCase):
         ], "Gram", [])
         self.assertEqual(total.native_value, 1.75)
 
+    def test_meter_reconciles_late_readings_and_restores_after_correction(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        from custom_components.bwt_best_water_home.api import BwtDataPoint, BwtDeviceStats
+
+        runtime = self._runtime()
+        entry = types.SimpleNamespace(entry_id="e", title="Perla")
+        meter = module.BwtWaterTotalHourlySensor(runtime, entry)
+        midnight = dt.datetime(2026, 12, 6, tzinfo=dt.UTC)
+        yesterday = midnight - dt.timedelta(days=1)
+        older = yesterday - dt.timedelta(days=1)
+        self._restore(meter, value=1000, unit="L", attributes={"total_l": 1000, "last_processed": older.isoformat()})
+        self.assertEqual(meter.native_value, 1000)
+
+        runtime.last_stats = BwtDeviceStats(
+            "Litre", [], "Gram", [], BwtDataPoint(yesterday, 75), midnight - dt.timedelta(hours=1),
+        )
+        self.assertEqual(meter.native_value, 1075)
+
+        # No bucket for today yet. Yesterday is still provisional for the meter.
+        runtime.last_stats = BwtDeviceStats(
+            "Litre", [BwtDataPoint(yesterday, 80)], "Gram", [BwtDataPoint(yesterday, 900)], until_date=midnight,
+        )
+        self.assertEqual(module.BwtDailyWaterSensor(runtime, entry).native_value, 80)
+        self.assertEqual(module.BwtDailySaltSensor(runtime, entry).native_value, 900)
+        self.assertEqual(meter.native_value, 1080)
+        self.assertEqual(meter.accumulator.last_processed, older)
+
+        def poll(today_l):
+            runtime.last_stats = BwtDeviceStats(
+                "Litre", [BwtDataPoint(yesterday, 85)], "Gram", [],
+                BwtDataPoint(midnight, today_l), midnight + dt.timedelta(hours=1),
+            )
+            return meter.native_value
+
+        self.assertEqual(poll(5), 1090)
+        self.assertEqual(meter.accumulator.last_processed, yesterday)
+        self.assertEqual(poll(5), 1090)
+        attrs = meter.extra_state_attributes
+        meter = module.BwtWaterTotalHourlySensor(runtime, entry)
+        runtime.last_stats = None
+        self._restore(meter, value=1090, unit="L", attributes=attrs)
+        self.assertEqual(meter.native_value, 1090)
+        self.assertEqual(poll(3), 1090)
+        self.assertEqual(poll(12), 1097)
+
+    def test_meter_includes_short_dst_day_once_at_local_midnight(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        from custom_components.bwt_best_water_home.api import BwtDataPoint, BwtDeviceStats
+
+        yesterday = dt.datetime(2026, 3, 28, 23, tzinfo=dt.UTC)
+        today = dt.datetime(2026, 3, 29, 22, tzinfo=dt.UTC)
+        runtime = self._runtime()
+        meter = module.BwtWaterTotalHourlySensor(runtime, types.SimpleNamespace(entry_id="e"))
+        for hours, checkpoint in [(0, None), (1, None), (2, yesterday)]:
+            runtime.last_stats = BwtDeviceStats(
+                "Litre", [BwtDataPoint(yesterday, 80)], "Gram", [],
+                BwtDataPoint(today, 5), today + dt.timedelta(hours=hours),
+            )
+            self.assertEqual(meter.native_value, 85)
+            self.assertEqual(meter.accumulator.last_processed, checkpoint)
+
     def test_last_refresh_sensor(self):
         sensor_module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
         runtime = self._runtime()
@@ -301,9 +362,11 @@ class SensorMetadataTests(unittest.TestCase):
         listeners[0]()
         self.assertFalse(any(isinstance(e, sensor_module.BwtStatusSensor) for e in added))
 
+        self.assertFalse(any(isinstance(e, sensor_module.BwtWaterTotalHourlySensor) for e in added))
         runtime.shadow_type = "SkylineShadow"
         listeners[0]()
         listeners[0]()
+        self.assertEqual(sum(isinstance(e, sensor_module.BwtWaterTotalHourlySensor) for e in added), 1)
         status = [e for e in added if isinstance(e, sensor_module.BwtStatusSensor)]
         self.assertEqual(len(status), len(sensor_module.STATUS_SENSORS))
 
