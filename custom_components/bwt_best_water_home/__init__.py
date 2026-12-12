@@ -8,6 +8,7 @@ import time
 from functools import partial
 from typing import TYPE_CHECKING
 
+from .accumulator import WaterAccumulator
 from .api import BwtAuthError, BwtBestWaterHomeClient, ExecutorTransport
 from .auth_flow import exchange_bwt_refresh_token_sync, extract_token_data
 from .const import DEFAULT_CRON_SCHEDULE, DEFAULT_SCAN_INTERVAL_MINUTES, DEFAULT_TIME_ZONE, DOMAIN
@@ -41,6 +42,7 @@ class BwtRuntime:
         self.time_zone = entry.options.get("time_zone", entry.data.get("time_zone", DEFAULT_TIME_ZONE))
         self.scan_interval = dt.timedelta(minutes=entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL_MINUTES))
         self.cron_schedule = entry.options.get("cron_schedule", entry.data.get("cron_schedule", DEFAULT_CRON_SCHEDULE))
+        self.water_accumulator = WaterAccumulator()
         self.last_stats = None
         self.last_products = []
         self._refresh_listeners = []
@@ -78,18 +80,6 @@ class BwtRuntime:
         self.last_stats = await self.client.get_device_stats(self.customer_id, selected_product, time_zone=self.time_zone)
         self._ready.set()
 
-    async def _async_refresh_hourly_statistics(self) -> None:
-        """Publish Skyline history without making legacy sensors depend on it."""
-        from .statistics import async_import_hourly_statistics
-
-        product = next((p for p in self.last_products if p.product_instance_id == self.product_id), None)
-        if product is None or product.shadow_type != "SkylineShadow":
-            return
-        if "recorder" not in self.hass.config.components:
-            return
-        stats = await self.client.get_device_stats(self.customer_id, product, resolution="Hour")
-        await async_import_hourly_statistics(self.hass, self.entry, product.name, stats)
-
     async def async_refresh_and_notify(self) -> None:
         async with self._refresh_lock:
             refreshed = False
@@ -105,14 +95,6 @@ class BwtRuntime:
                     raise
             for listener in tuple(self._refresh_listeners):
                 listener()
-            try:
-                await self._async_refresh_hourly_statistics()
-            except BwtAuthError:
-                # The next scheduled poll follows the usual token-refresh path.
-                # Daily entities have already been updated successfully.
-                _LOGGER.warning("BWT hourly statistics authentication failed; will retry next poll")
-            except Exception:
-                _LOGGER.exception("BWT hourly statistics update failed; will retry next poll")
 
     def _token_expires_soon(self) -> bool:
         expires_at = self.entry.data.get("expires_at")

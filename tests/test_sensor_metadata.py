@@ -6,6 +6,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+from custom_components.bwt_best_water_home.accumulator import WaterAccumulator
 from custom_components.bwt_best_water_home.api import BwtDataPoint, BwtDeviceStats
 
 
@@ -101,7 +102,7 @@ class SensorMetadataTests(unittest.TestCase):
         sensor_module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
 
         self.assertEqual(sensor_module.BwtDailyWaterSensor._attr_device_class, "water")
-        self.assertEqual(sensor_module.BwtDailyWaterSensor._attr_state_class, "total")
+        self.assertEqual(sensor_module.BwtDailyWaterSensor._attr_state_class, "total_increasing")
 
     def test_daily_consumption_sensor_names_are_clear_and_coherent(self):
         sensor_module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
@@ -136,16 +137,77 @@ class SensorMetadataTests(unittest.TestCase):
         now = dt.datetime.now(dt.UTC)
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         stats = BwtDeviceStats("Litre", [BwtDataPoint(today, 52)], "Gram", [BwtDataPoint(today, 2100)], "UTC", True)
-        runtime = types.SimpleNamespace(product_id="product", product_name="Softener", last_stats=stats)
+        runtime = types.SimpleNamespace(product_id="product", product_name="Softener", water_accumulator=WaterAccumulator(1000), last_stats=stats)
         entry = types.SimpleNamespace(entry_id="entry", title="Softener")
         water, salt = module.BwtDailyWaterSensor(runtime, entry), module.BwtDailySaltSensor(runtime, entry)
-        self.assertEqual(water.native_value, 52)
+        self.assertEqual(water.native_value, 1052)
         self.assertEqual(salt.native_value, 2100)
         self.assertEqual(salt.native_unit_of_measurement, "g")
         self.assertEqual(water.extra_state_attributes["period_start"], today.isoformat())
         total = module.BwtWaterTotalSensor(runtime, entry)
-        total.accumulator.total_l = 1000
         self.assertEqual(total.native_value, 1.0)  # Today's partial day is not added to legacy total.
+
+    def test_water_meter_reconciles_rollover_and_restores_after_correction(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        entry = types.SimpleNamespace(entry_id="entry", title="Softener")
+        runtime = types.SimpleNamespace(product_id="product", product_name="Softener",
+                                        water_accumulator=WaterAccumulator())
+        total = module.BwtWaterTotalSensor(runtime, entry)
+        meter = module.BwtDailyWaterSensor(runtime, entry)
+        today = dt.datetime.now(dt.UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        yesterday = today - dt.timedelta(days=1)
+        older = yesterday - dt.timedelta(days=1)
+        total._restore_checkpoint({"total_l": 1000, "last_processed": older.isoformat()})
+        meter._restore_checkpoint({"period_start": yesterday.isoformat()})  # Old daily entity.
+        runtime.last_stats = BwtDeviceStats("Litre", [BwtDataPoint(yesterday, 75)],
+                                            "Gram", [], "UTC", True, yesterday)
+        with patch.object(module, "_daily_point", return_value=runtime.last_stats.water_points[0]):
+            self.assertEqual(meter.native_value, 1075)
+        self.assertEqual(total.native_value, 1)
+        runtime.last_stats = BwtDeviceStats("Litre", [BwtDataPoint(yesterday, 80)],
+                                            "Gram", [], "UTC", True, today)
+        self.assertIsNone(meter.native_value)
+        runtime.last_stats.water_points.append(BwtDataPoint(today, 5))
+        self.assertEqual(meter.native_value, 1085)
+        self.assertEqual(total.native_value, 1.08)
+        self.assertEqual(meter.native_value, 1085)
+
+        attrs = meter.extra_state_attributes
+        runtime.water_accumulator = WaterAccumulator()
+        meter = module.BwtDailyWaterSensor(runtime, entry)
+        meter._restore_checkpoint(attrs)
+        runtime.last_stats.water_points[-1] = BwtDataPoint(today, 3)
+        self.assertEqual(meter.native_value, 1085)
+        runtime.last_stats.water_points[-1] = BwtDataPoint(today, 12)
+        self.assertEqual(meter.native_value, 1092)
+
+    def test_water_meter_includes_short_dst_day_once_at_local_midnight(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        yesterday = dt.datetime(2026, 3, 28, 23, tzinfo=dt.UTC)
+        today = dt.datetime(2026, 3, 29, 22, tzinfo=dt.UTC)
+        points = [BwtDataPoint(yesterday, 80), BwtDataPoint(today, 5)]
+        stats = BwtDeviceStats("Litre", points, "Gram", [], "Europe/Brussels", True, today)
+        runtime = types.SimpleNamespace(product_id="product", product_name="Softener",
+                                        water_accumulator=WaterAccumulator(), last_stats=stats)
+        meter = module.BwtDailyWaterSensor(runtime, types.SimpleNamespace(entry_id="entry"))
+        with patch.object(module, "dt", wraps=dt) as clock:
+            clock.datetime.now.return_value = today
+            self.assertEqual(meter.native_value, 85)
+            self.assertIsNone(runtime.water_accumulator.last_processed)
+            later = today + dt.timedelta(hours=1)
+            runtime.last_stats = BwtDeviceStats("Litre", points, "Gram", [], "Europe/Brussels", True, later)
+            clock.datetime.now.return_value = later
+            self.assertEqual(meter.native_value, 85)
+            self.assertEqual(runtime.water_accumulator.last_processed, yesterday)
+
+    def test_perla_water_meter_does_not_add_latest_closed_bucket_twice(self):
+        module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
+        points = [BwtDataPoint(dt.datetime(2025, 1, day, tzinfo=dt.UTC), 40) for day in (1, 2)]
+        runtime = types.SimpleNamespace(product_id="product", product_name="Softener",
+                                        water_accumulator=WaterAccumulator(),
+                                        last_stats=BwtDeviceStats("Litre", points, "Gram", []))
+        meter = module.BwtDailyWaterSensor(runtime, types.SimpleNamespace(entry_id="entry"))
+        self.assertEqual(meter.native_value, 80)
 
     def test_scheduled_failure_still_schedules_next_poll(self):
         module = importlib.import_module("custom_components.bwt_best_water_home.sensor")
