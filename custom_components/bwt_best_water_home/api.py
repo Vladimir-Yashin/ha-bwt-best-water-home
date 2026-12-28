@@ -46,6 +46,8 @@ class BwtDeviceStats:
     water_points: list[BwtDataPoint]
     salt_unit: str | None
     salt_points: list[BwtDataPoint]
+    water_today: BwtDataPoint | None = None
+    until_date: dt.datetime | None = None
 
 
 BwtSkylineStats = BwtDeviceStats
@@ -322,8 +324,9 @@ class BwtBestWaterHomeClient:
             customer_id,
             product_instance_id,
             days=days,
-            time_zone=time_zone,
+            time_zone="UTC" if resolution == "Hour" else time_zone,
             resolution=resolution,
+            include_today=resolution == "Day",
         )
 
     async def get_perla_stats(
@@ -363,8 +366,11 @@ class BwtBestWaterHomeClient:
         days: int,
         time_zone: str,
         resolution: str,
+        include_today: bool = False,
     ) -> BwtDeviceStats:
-        from_date, until_date = _bucketed_stats_window(days=days, time_zone=time_zone)
+        from_date, until_date = _bucketed_stats_window(
+            days=days, time_zone=time_zone, resolution=resolution, include_today=include_today,
+        )
         data = await self._graphql(query, {
             "productInstanceId": product_instance_id,
             "format": resolution,
@@ -375,16 +381,35 @@ class BwtBestWaterHomeClient:
         stats = data.get("data") or {}
         water = stats.get("water") or {}
         salt = stats.get("salt") or {}
+        water_points = _parse_points(water.get("dataPoints") or [])
+        salt_points = _parse_points(salt.get("dataPoints") or [])
+        water_today = None
+        if include_today:
+            # Split at the device's midnight at query time, even if the response
+            # arrives tomorrow. Existing sensors only see completed days.
+            zone = _zoneinfo_or_utc(time_zone)
+            today = until_date.astimezone(zone).date()
+            water_today = next((p for p in water_points if p.date.astimezone(zone).date() == today), None)
+            water_points = [p for p in water_points if p.date.astimezone(zone).date() < today]
+            salt_points = [p for p in salt_points if p.date.astimezone(zone).date() < today]
         return BwtDeviceStats(
             water_unit=water.get("measurementUnit"),
-            water_points=_parse_points(water.get("dataPoints") or []),
+            water_points=water_points,
             salt_unit=salt.get("measurementUnit"),
-            salt_points=_parse_points(salt.get("dataPoints") or []),
+            salt_points=salt_points,
+            water_today=water_today,
+            until_date=until_date,
         )
 
 
 def _parse_points(points: list[dict[str, Any]]) -> list[BwtDataPoint]:
-    return [BwtDataPoint(date=_parse_datetime(point["date"]), value=float(point["value"])) for point in points]
+    parsed = []
+    for point in points:
+        if not point or point.get("value") is None:
+            continue
+        if (date := _parse_datetime(point.get("date"))) is not None:
+            parsed.append(BwtDataPoint(date=date, value=float(point["value"])))
+    return parsed
 
 
 def _parse_datetime(value: Any) -> dt.datetime | None:
@@ -407,17 +432,27 @@ def _bucketed_stats_window(
     days: int = 7,
     time_zone: str = DEFAULT_TIME_ZONE,
     now: dt.datetime | None = None,
+    resolution: str = "Day",
+    include_today: bool = False,
 ) -> tuple[dt.datetime, dt.datetime]:
-    """Return the app-style closed daily statistics window."""
+    """Return daily history or the last 48 complete UTC hours.
+
+    Skyline rejects hourly requests spanning more than 48 hours. Use UTC hour
+    boundaries so DST never changes the duration or duplicates a bucket.
+    """
 
     zone = _zoneinfo_or_utc(time_zone)
     current = now or dt.datetime.now(dt.UTC)
     if current.tzinfo is None:
         current = current.replace(tzinfo=dt.UTC)
+    if resolution == "Hour":
+        hour = current.astimezone(dt.UTC).replace(minute=0, second=0, microsecond=0)
+        return hour - dt.timedelta(hours=48), hour - dt.timedelta(milliseconds=1)
     local_now = current.astimezone(zone)
     from_local = (local_now - dt.timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
     until_local = (local_now - dt.timedelta(days=1)).replace(hour=23, minute=59, second=59, microsecond=999000)
-    return from_local.astimezone(dt.UTC), until_local.astimezone(dt.UTC)
+    until_date = current if include_today else until_local
+    return from_local.astimezone(dt.UTC), until_date.astimezone(dt.UTC)
 
 
 def _zoneinfo_or_utc(time_zone: str) -> dt.tzinfo:
